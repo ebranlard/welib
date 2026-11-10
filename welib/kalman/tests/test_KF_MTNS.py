@@ -48,6 +48,18 @@ def test_case3_MonopileAndTower():
     check(s, R2=dict(x=0.996, q_FA1=0.980, WS=0.990, PtfmIMUAx=0.973, NcIMUAx=0.933, Fx_sb=0.791, My_sb=0.955, Fx_i=0.957, My_i=0.973),
              eps=dict(x=0.80, q_FA1=2.06, Fx_sb=4.74, My_sb=2.36))
 
+def test_case3_ConditionAgnostic():
+    """ Other sea state and wind (not the tuning ones): wave estimation with sea-state agnostic strategies should not diverge """
+    if os.getenv('GITHUB_ACTIONS') == 'true':
+        pytest.skip("MTNS not ready")
+    fst = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../examples/_simulations/06_Jonswap_More/OF_F3T1S1_H1A1_Hs=2.5_Tp=10_U10.fst')
+    lin = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../examples/_simulations/00_EVA/OF_F3T1S1_H1A1.1_nLinFiles=5.pkl')
+    if not (os.path.exists(fst.replace('.fst', '.outb')) and os.path.exists(lin)):
+        pytest.skip('data not available')
+    _, s = FullStructure_WithWave(method='Hybrid', tRange=[5, 600], fstFile=fst, condition_agnostic='adaptive')
+    assert s['q_h']['R2'] > 0.05
+    assert s['q_h']['sigRatio'] < 1.0
+
 def test_case3_Hybrid():
     if os.getenv('GITHUB_ACTIONS') == 'true':
         NOTE('test Offshore FTNS not ready yet')

@@ -27,9 +27,59 @@ from welib.yams.section_loads import beamSectionLoadsFromShapeFunctions
 
 
 # --------------------------------------------------------------------------------}
+# --- Compact summary of the (averaged) OpenFAST linearization
+# --------------------------------------------------------------------------------{
+# The linearization files of the full turbine are huge (~1GB each). The filter only uses a few rows/columns of the averaged matrices
+# (see KalmanFilterMTNS._set_openfast_submatrix). They can be exported to a small json file, that is then given instead of the lin files
+# (linFiles=['xxx_linsummary.json']). Used by unit tests. The summary gives exactly the same filter as the lin files.
+_LIN_X = ['PtfmSurge_[m]', 'PtfmPitch_[rad]', 'qt1FA_[m]', 'd_PtfmSurge_[m/s]', 'd_PtfmPitch_[rad/s]', 'd_qt1FA_[m/s]']
+_LIN_ACC_ROWS = ['d_PtfmSurge_[m/s]', 'd_PtfmPitch_[rad/s]', 'd_qt1FA_[m/s]']
+_LIN_SUMMARY = dict(
+    A = (_LIN_ACC_ROWS, _LIN_X),
+    B = (_LIN_ACC_ROWS + ['d_psi_rot_[rad/s]'], ['PtfmFxN1_[N]', 'PtfmMyN1_[Nm]', 'NacFxN1_[N]', 'NacFzN1_[N]', 'NacMyN1_[Nm]', 'HubFxN1_[N]', 'HubFzN1_[N]', 'Qgen_[Nm]']),
+    C = (['QD2_Sg_[m/s^2]', 'Q_P_[rad]', 'QD2_P_[rad/s^2]', 'QD2_TFA1_[m/s^2]', 'NcIMUTAxs_[m/s^2]'], _LIN_X),
+    D = (['QD2_Sg_[m/s^2]', 'Q_P_[rad]', 'QD2_P_[rad/s^2]', 'QD2_TFA1_[m/s^2]', 'NcIMUTAxs_[m/s^2]'], ['HubFxN1_[N]', 'HubFzN1_[N]', 'PtfmFxN1_[N]', 'PtfmMyN1_[Nm]', 'NacFzN1_[N]', 'NacMyN1_[Nm]']),
+)
+_LIN_Y = ['QD2_Sg_[m/s^2]', 'Q_P_[rad]', 'QD2_P_[rad/s^2]', 'QD2_TFA1_[m/s^2]', 'NcIMUTAxs_[m/s^2]', 'ADRtAeroFxh_[N]'] # outputs (operating point)
+
+def export_lin_summary(OF_lin, filename):
+    """ Writes the rows/columns of the averaged OpenFAST linear model used by KalmanFilterMTNS to a json file.
+    OF_lin: output of KalmanFilterMTNS._load_openfast_lin (or KF.mats['OF_lin']) """
+    import json
+    FL = OF_lin['FL']
+    xdescr = [str(l) for l in FL.xdescr]; xop = np.asarray(FL.xop_mean).ravel()
+    ydescr = [str(l) for l in FL.ydescr]
+    yop_all = np.mean([np.asarray(OP.Data[0].y).ravel() for OP in FL.OP_Data], axis=0)
+    S = {'description': 'Averaged OpenFAST linearization, only the rows/columns used by KalmanFilterMTNS (export_lin_summary)'}
+    for nm, (rows, cols) in _LIN_SUMMARY.items():
+        S[nm] = OF_lin[nm].loc[rows, cols].to_dict(orient='split')
+    S['xop'] = {l: float(xop[xdescr.index(l)]) for l in _LIN_X}
+    S['yop'] = {l: float(yop_all[ydescr.index(l)]) for l in _LIN_Y if l in ydescr}
+    with open(filename, 'w') as f:
+        json.dump(S, f, indent=0)
+
+def load_lin_summary(filename):
+    """ Same as KalmanFilterMTNS._load_openfast_lin, from a json file written by export_lin_summary """
+    import json
+    from types import SimpleNamespace
+    with open(filename, 'r') as f:
+        S = json.load(f)
+    OF_lin = {nm: pd.DataFrame(S[nm]['data'], index=S[nm]['index'], columns=S[nm]['columns']) for nm in _LIN_SUMMARY}
+    ydescr = list(S['yop'].keys())
+    FL = SimpleNamespace(xdescr=list(S['xop'].keys()), xop_mean=np.array(list(S['xop'].values())), ydescr=ydescr,
+                         OP_Data=[SimpleNamespace(Data=[SimpleNamespace(y=np.array(list(S['yop'].values())))])]) # single OP: the mean
+    OF_lin['FL'] = FL
+    return OF_lin
+
+
+# --------------------------------------------------------------------------------}
 # --- Kalman Filter 
 # --------------------------------------------------------------------------------{
 # The parts that changes from model to model are the time loop, potentially the measurement preps and postprocessing
+
+# Defaults of the condition-agnostic strategies (see main). Hs_map: see main ('adaptive')
+AGNOSTIC_DEFAULTS = {'Tp':9.0, 'zeta':0.2, 'QB_scale':10.0, 'Hs_nom':4.0, 'QB_scale_pass1':100.0,
+                     'Hs_map':dict(a=0.01, b=0.031, cw=0.0011, WS0=10.0, lo=1.0, hi=8.1)}
 
 class KalmanFilterMTNS(KalmanFilter):
 
@@ -255,14 +305,9 @@ class KalmanFilterMTNS(KalmanFilter):
                 WT._GM_hydro_added = True
 
         # Shaping filter parameters, state equation of the waves is in _set_common_submatrix
-        if Tp==12.7:
-            KF.Sw= 2.3835e-01
-        elif Tp==10.0:
-            KF.Sw= 2.3835e-01/2
-        else:
-            raise NotImplementedError(f'Tp={Tp}')
+        KF.Sw= 2.3835e-01/2 if Tp==10.0 else 2.3835e-01 # Only used by the monopile-only sigmas
         KF.omega_p = 2*np.pi/Tp
-        KF.zeta    = zeta
+        KF.zeta    = KF.setup_opts.get('zeta', zeta)
         print('omega_p^2', KF.omega_p**2, '2 zeta omega_p', 2*KF.zeta*KF.omega_p)
 
     def _k_h(KF):
@@ -534,7 +579,10 @@ class KalmanFilterMTNS(KalmanFilter):
                         print('{:>8s} {:>8s}: {:14.5e} {:14.5e} {:14.5e} {:10.3f}'.format(rows[i], cols[j], Y[i,j], O[i,j], O[i,j]-Y[i,j], ratio))
 
     def _load_openfast_lin(KF, linFiles):
-        """ Reads the OpenFAST linear files (from pickle if available) and returns the averaged matrices """
+        """ Reads the OpenFAST linear files (from pickle if available) and returns the averaged matrices.
+        If the first file is a .json "lin summary" (see export_lin_summary), the compact summary is used instead of the lin files (for unit tests) """
+        if linFiles[0].lower().endswith('.json'):
+            return load_lin_summary(linFiles[0])
 
         from welib.fast.FASTLin import FASTLin
         sX_sel  =['PtfmSurge_[m]', 'PtfmHeave_[m]', 'PtfmPitch_[rad]', 'qt1FA_[m]', 'psi_rot_[rad]']
@@ -808,6 +856,8 @@ class KalmanFilterMTNS(KalmanFilter):
                 break
             P = Pn
         KF.Kt, KF.Pt, KF.P = Kt, Pt, Pt[-1]
+        S = C @ P1m @ C.T + R
+        KF.Sinv, KF.logdetS = np.linalg.inv(S), np.linalg.slogdet(S)[1]
         return Kt
 
     def timeLoop(KF):
@@ -821,7 +871,8 @@ class KalmanFilterMTNS(KalmanFilter):
         X_hat  = np.zeros((nt, nX)); XD_hat = np.zeros((nt, nX)); Y_hat = np.zeros((nt, KF.nY)); U_hat = np.zeros((nt, KF.nU))
         S_hat  = KF.S_clean.values.copy()   # Row 0 = clean values (initial conditions)
         iS     = {s:i for i,s in enumerate(KF.sS)}
-        Thrust_t = np.zeros(nt); Qaero_t = np.zeros(nt); GF_t = np.zeros(nt)
+        Thrust_t = np.zeros(nt); Qaero_t = np.zeros(nt); GF_t = np.zeros(nt); nll_t = np.zeros(nt)
+        Sinv, logdetS = KF.Sinv, KF.logdetS
         iU, iY, iX = KF.iU, KF.iY, KF.iX
         hasWSE  = KF.wse is not None
         bFull   = 'x' in KF.sX or KF.method=='OpenFAST' # physical thrust is the input (generalized forces are built in B)
@@ -854,7 +905,9 @@ class KalmanFilterMTNS(KalmanFilter):
             if bThrustY   : y[iY['Thrust']] = Thrust # We use previous estimated thrust as measurement.
             # --- Kalman filter, predict and update
             xm = Ad @ x + Bd @ u
-            x  = xm + Kt[it+1] @ (y - (C @ xm + D @ u))
+            nu = y - (C @ xm + D @ u) # innovation
+            x  = xm + Kt[it+1] @ nu
+            nll_t[it+1] = nu @ Sinv @ nu + logdetS # -2 log-likelihood of the innovation
             x_dot = A @ x + B @ u
             # --- Estimate Wind Speed and Thrust
             Thrust = 0; Qaero_hat = 0; WS_hat = 0
@@ -892,6 +945,7 @@ class KalmanFilterMTNS(KalmanFilter):
         if 'Thrust' in iS   : S_hat[1:, iS['Thrust']]    = Thrust_t[1:]
         if 'GenThrust' in iS: S_hat[1:, iS['GenThrust']] = GF_t[1:]
         KF.S_hat.iloc[:,:] = S_hat
+        KF.nll_t = nll_t
         # --- Section loads (post-processing, estimates are not fed back into the filter)
         KF.sectionLoads(X_hat, XD_hat, Thrust_t)
 
@@ -1028,6 +1082,35 @@ def main(fstFile, tmin=0, tmax=20,
     if tRangeStats is None:
          tRangeStats = [tmin, tmax]
 
+    # --- Condition-agnostic strategies for the wave estimator (sea state unknown). setup_opts['condition_agnostic']:
+    #   None       : sea-state specific tuning (Tp=12.7, Hs=8.1), as originally tuned
+    #   'fixed'    : compromise values for the shaping filter (Tp, damping), nominal Hs for the wave process noise, and
+    #                larger bias process noise (Bx, Bphi), so that thrust errors (wind) are not interpreted as waves
+    #   'adaptive' : 'fixed', followed by a second pass where the wave process noise is scaled with the Hs inferred from the
+    #                first pass (only the measurements are used)
+    setup_opts = dict(setup_opts)
+    agn = setup_opts.get('condition_agnostic')
+    if agn:
+        setup_opts = {**AGNOSTIC_DEFAULTS, **setup_opts}
+        Tp = setup_opts['Tp']
+        if agn == 'adaptive' and 'Hs' not in setup_opts:
+            KF1, _, _ = main(fstFile, tmin=tmin, tmax=tmax, show=False, export=False, compFile=compFile, hydroShapeFile=hydroShapeFile,
+                             aeroMapFile=aeroMapFile, operFile=operFile, linFiles=linFiles, method=method, hacks=hacks, Tp=Tp,
+                             nUnderSamp=nUnderSamp, setup_opts={**setup_opts, 'condition_agnostic':'fixed', 'Hs':setup_opts['Hs_nom'], 'QB_scale':setup_opts['QB_scale_pass1']},
+                             tRangeStats=tRangeStats)
+            iT = KF1.time >= KF1.time[0] + min(60.0, 0.1*(KF1.time[-1]-KF1.time[0])) # skipping filter transient
+            Hs_hat = 4*np.std(KF1.X_hat['q_h'].values[iT])
+            WS_hat = np.mean(KF1.S_hat['WS'].values[iT])
+            m = setup_opts['Hs_map']
+            # Wave amplitude estimated with strongly relaxed bias states: Hs_hat^2 ~ a + b Hs, plus a wind contribution
+            # (turbulent thrust leaking into the wave states), growing with the estimated mean wind speed above WS0
+            Hs_hat_c = np.sqrt(max(Hs_hat**2 - m['cw']*max(WS_hat-m['WS0'], 0)**2, 0))
+            setup_opts['Hs'] = float(np.clip((Hs_hat_c**2 - m['a'])/m['b'], m['lo'], m['hi']))
+            NOTE('Wave adaptation: WS={:.1f} Hs_hat={:.2f} (corrected {:.2f}) -> Hs used for Qw={:.2f}'.format(WS_hat, Hs_hat, Hs_hat_c, setup_opts['Hs']))
+            setup_opts['waveAdapt'] = dict(WS=WS_hat, Hs_hat=Hs_hat, Hs_hat_c=Hs_hat_c, Hs=setup_opts['Hs'])
+        elif 'Hs' not in setup_opts:
+            setup_opts['Hs'] = setup_opts['Hs_nom']
+
     base = os.path.splitext(fstFile)[0] + '_DigitalTwin'
 
     # --- Read reference output DataFrame 
@@ -1144,11 +1227,11 @@ def main(fstFile, tmin=0, tmax=20,
         sigs['Q']['dphi_y'] = np.sqrt(6e-8)
         sigs['Q']['dq_FA1'] = np.sqrt(1e-5 if getattr(KF, 'method', 'YAMS') == 'OpenFAST' else 1e-3) # OpenFAST lin. dynamics are more accurate
         sigs['Q']['q_h']    = np.sqrt(2e-6)
-        sigs['Q']['dq_h']   = np.sqrt(0.02)
+        sigs['Q']['dq_h']   = np.sqrt(0.02 * setup_opts.get('Qw_scale', 1.0) * ((setup_opts['Hs']/8.1)**2 * (12.7/Tp)**3 if 'Hs' in setup_opts else 1.0))
         sigs['y']['NcIMUAx'] = np.sqrt(1e-2)
         if 'Bx' in KF.sX:
-            sigs['Q']['Bx']   = np.sqrt(1e9)
-            sigs['Q']['Bphi'] = np.sqrt(1e11)
+            sigs['Q']['Bx']   = np.sqrt(1e9  * setup_opts.get('QB_scale', 1.0))
+            sigs['Q']['Bphi'] = np.sqrt(1e11 * setup_opts.get('QB_scale', 1.0))
     sigs['x'] = sigs['Q'].copy()
 
 
@@ -1230,7 +1313,7 @@ def main(fstFile, tmin=0, tmax=20,
     with Timer('KF time loop'):
         KF.timeLoop()
     df_sl = KF.dfOut
-    if KF.sl_mode == 'exact':
+    if KF.sl_mode == 'exact' and export:
         file_sl = base + '_SectionLoads_KF_timeloop.outb'
         df_sl.to_outb(file_sl)
         print('Export:', file_sl)
@@ -1277,7 +1360,9 @@ def main(fstFile, tmin=0, tmax=20,
     return KF, df_ref, df_sl
 
 
-def mainWrapper(fstFile, setup_opts, hacks, method, tRange=[0,600], show=False, linFiles=None):
+def mainWrapper(fstFile, setup_opts, hacks, method, tRange=[0,600], show=False, linFiles=None,
+                aeroMapFile=None, operFile=None, hydroShapeFile=None, export=True):
+    """ Data files default to the ones of welib/kalman/examples; they can be given to run on data located elsewhere (e.g. a project folder) """
     if linFiles is None:
         linFiles=[]
         linFiles      += [os.path.join(scriptDir, 'examples/_simulations/00_EVA/OF_F3T1S1_H1A1.1.lin')]
@@ -1289,10 +1374,13 @@ def mainWrapper(fstFile, setup_opts, hacks, method, tRange=[0,600], show=False, 
     compFile=None
 
     #compFile       = os.path.join(scriptDir, 'examples/_simulations/Waves/UserDefJonswap_Hs=8.1_Tp=12.7_h=34.csv')
-    aeroMapFile    = os.path.join(scriptDir, 'examples/_simulations/IEA-22-280-RWT/IEA-22-280-RWT_Cp_Ct_Cq.rpf')
-    operFile       = os.path.join(scriptDir, 'examples/_simulations/IEA-22-280-RWT/IEA-22-280-RWT_OperOpenFAST.csv')
-
-    hydroShapeFile = os.path.join(scriptDir, 'examples/_data/IEA22_HydroShapeFunction_Hs=8.1_Tp=12.7.csv')
+    if aeroMapFile is None:
+        aeroMapFile = os.path.join(scriptDir, 'examples/_simulations/IEA-22-280-RWT/IEA-22-280-RWT_Cp_Ct_Cq.rpf')
+    if operFile is None:
+        operFile    = os.path.join(scriptDir, 'examples/_simulations/IEA-22-280-RWT/IEA-22-280-RWT_OperOpenFAST.csv')
+    if hydroShapeFile is None:
+        hydroShapeFile = setup_opts.get('hydroShapeFile', os.path.join(scriptDir, 'examples/_data/IEA22_HydroShapeFunction_Hs=8.1_Tp=12.7.csv'))
+    Tp             = setup_opts.get('Tp', 12.7)
 
 
     if hacks is None:
@@ -1307,13 +1395,13 @@ def mainWrapper(fstFile, setup_opts, hacks, method, tRange=[0,600], show=False, 
         #hacks = {'SL_cleanQ':True, 'SL_cleanEtaDot':True, 'SL_cleanFtop':True} # <<<< EXAMPLE
 
     KF, _, _ = main(fstFile=fstFile, linFiles=linFiles, 
-         compFile=compFile,  hydroShapeFile=hydroShapeFile, Tp=12.7,
+         compFile=compFile,  hydroShapeFile=hydroShapeFile, Tp=Tp,
          aeroMapFile=aeroMapFile, operFile=operFile,
          hacks=hacks, show=show,
          nUnderSamp=1,
          tmin=tRange[0], tmax=tRange[1],
          method=method, setup_opts=setup_opts,
-         export=True,
+         export=export,
          )
     return KF, KF.statsDict
 
@@ -1367,7 +1455,8 @@ def FullStructure_NoWave_NoMonopileDOFs(method='YAMS', tRange=[0,600], hacks=Non
     return mainWrapper(fstFile=fstFile, method=method, hacks=hacks, setup_opts=setup_opts, tRange=tRange, show=show, linFiles=linFiles)
 
 
-def FullStructure_WithWave(method='YAMS', tRange=[0,600], hacks=None, show=False, sl_mode='linear'):
+def FullStructure_WithWave(method='YAMS', tRange=[0,600], hacks=None, show=False, sl_mode='linear', condition_agnostic=None, fstFile=None, **opts):
+    """ condition_agnostic: None, 'fixed' or 'adaptive' (see main). fstFile: other sea state/wind case. opts: overrides of setup_opts"""
     linFiles=[]
     linFiles      += [os.path.join(scriptDir, 'examples/_simulations/00_EVA/OF_F3T1S1_H1A1.1.lin')]
     linFiles      += [os.path.join(scriptDir, 'examples/_simulations/00_EVA/OF_F3T1S1_H1A1_Trim4mps.1.lin')]
@@ -1375,10 +1464,12 @@ def FullStructure_WithWave(method='YAMS', tRange=[0,600], hacks=None, show=False
     linFiles      += [os.path.join(scriptDir, 'examples/_simulations/00_EVA/OF_F3T1S1_H1A1_Trim10mps.1.lin')]
     linFiles      += [os.path.join(scriptDir, 'examples/_simulations/00_EVA/OF_F3T1S1_H1A1_Trim12mps.1.lin')]
 
-    fstFile  = os.path.join(scriptDir, 'examples/_simulations/06_Jonswap/OF_F3T1S1_H1A1_Hs=8.1_Tp=12.7.fst'); 
+    if fstFile is None:
+        fstFile  = os.path.join(scriptDir, 'examples/_simulations/06_Jonswap/OF_F3T1S1_H1A1_Hs=8.1_Tp=12.7.fst'); 
 
     # Explicit setup_opts for Case 3 (Full structure)
     setup_opts = {
+        'condition_agnostic': condition_agnostic, # None: tuned for Hs=8.1,Tp=12.7. 'fixed'/'adaptive': sea-state agnostic wave estimation
         'hydro_states': True,           # Wave estimation enabled
         'monopileDOFs': True,           # Use monopile DOFs (platform surge, pitch)
         'aero_est': True,               # Aerodynamic force estimation
@@ -1393,6 +1484,7 @@ def FullStructure_WithWave(method='YAMS', tRange=[0,600], hacks=None, show=False
         'kh_scale': [1.0, 1.0],         # Wave hydro scale (x2 by default, no scale)
         'static_bias': [0, 0, 0],       # Static bias offset (platform forces)
     }
+    setup_opts.update(opts)
     return mainWrapper(fstFile=fstFile, method=method, hacks=hacks, setup_opts=setup_opts, tRange=tRange, show=show, linFiles=linFiles)
 
 
